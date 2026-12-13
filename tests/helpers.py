@@ -127,6 +127,11 @@ class StoreCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        # what the engine prints (progress, notices) stays out of the test output; a test reads it from self.stdout
+        self.stdout = io.StringIO()
+        quiet = contextlib.redirect_stdout(self.stdout)
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
         self.patch(config, "CONFIG_DIR", self.root)
         # tests never read the real mailbox: whatever mailbox does not stub out fails here
         self.patch(sources, "get", lambda cfg: self.fail("test reached the real mail source"))
@@ -145,6 +150,10 @@ class StoreCase(unittest.TestCase):
         patcher = mock.patch.object(target, name, value)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def scope(self, cfg=None) -> store.Scope:
+        """The test database seen with `cfg` (default: self.cfg) – what the views and upkeep take."""
+        return store.Scope(self.db, cfg or self.cfg)
 
     def save(self, batch, now=NOW, **lists):
         """Saves a run with the given model answer and regenerates notes; returns IDs of new items."""
@@ -217,7 +226,7 @@ class PipelineCase(StoreCase):
             if not hours and store.get_meta(self.db, "mail_state") == mailbox.signature(self.cfg):
                 pipeline.tick(self.db, self.cfg, now)
             else:
-                pipeline._run(self.db, self.cfg, now, hours, False)
+                pipeline._run(self.db, self.cfg, now, hours)
 
     def summarised(self) -> list[str]:
         """Subjects of the e-mails the model got in the last call."""

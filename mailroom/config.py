@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 # Everything the app remembers lives here. Paths are derived on every call, so redirecting
@@ -88,6 +89,8 @@ NUMBERS = ("num_ctx", "max_body_chars", "waiting_days", "attachment_chars", "inv
            "lookback_hours", "model_gap_minutes", "stale_days")
 OPTIONAL_NUMBERS = ("body_retention_days", "backup_keep", "digest_hour", "meeting_prep_minutes")  # null = off
 LISTS = ("bulk_recipients", "ignore", "accounts_off", "mcp_accounts")
+# keys with a fixed set of values; notify also takes the booleans of older versions (true = all, false = off)
+CHOICES = {"folders": ("inbox", "all"), "notify": ("actions", "all", "off")}
 
 
 def private_dir(path: Path) -> None:
@@ -148,6 +151,20 @@ def load_config() -> dict:
     if not isinstance(data, dict):
         raise SystemExit(f"Konfigurace {path} musí být objekt JSON ({{ … }}).")
     cfg = {**DEFAULT_CONFIG, **data}
+    # Mistakes that need not stop the agent: shown in Status (services.health), printed only in a terminal
+    # (not every minute into the agent's log, nor before every error in Raycast)
+    problems = []
+    unknown = sorted(set(data) - set(DEFAULT_CONFIG))
+    if unknown:  # a typo would otherwise silently leave the default in place
+        problems.append(f"Unknown config keys, not used: {', '.join(unknown)}")
+    for key in CHOICES:
+        value = cfg[key]
+        if not ((key == "notify" and isinstance(value, bool)) or value in CHOICES[key]):
+            problems.append(f"Config \"{key}\" has an invalid value; using \"{DEFAULT_CONFIG[key]}\"")
+            cfg[key] = DEFAULT_CONFIG[key]
+    cfg["_problems"] = problems
+    if problems and sys.stderr.isatty():
+        print("\n".join(problems), file=sys.stderr)
     for key in LISTS:
         cfg[key] = [cfg[key]] if isinstance(cfg[key], str) else cfg[key]
         if not isinstance(cfg[key], list) or not all(isinstance(x, str) for x in cfg[key]):
@@ -156,7 +173,8 @@ def load_config() -> dict:
         if isinstance(cfg[key], bool) or not isinstance(cfg[key], (int, float)) or cfg[key] < 0:
             raise SystemExit(f"Konfigurace {path}: „{key}“ musí být nezáporné číslo.")
     for key in OPTIONAL_NUMBERS:
-        if cfg[key] is not None and (isinstance(cfg[key], bool) or not isinstance(cfg[key], (int, float)) or cfg[key] < 0):
+        if cfg[key] is not None and (isinstance(cfg[key], bool) or not isinstance(cfg[key], (int, float))
+                                     or cfg[key] < 0):
             raise SystemExit(f"Konfigurace {path}: „{key}“ musí být nezáporné číslo nebo null.")
     review = cfg["review"]
 
@@ -173,7 +191,8 @@ def load_config() -> dict:
         raise SystemExit(f"Konfigurace {path}: „ollama_url“ musí začínat http:// nebo https://.")
     plan = cfg["schedule"]
     timed = isinstance(plan, dict) and within(plan.get("hour"), 0, 23) and within(plan.get("minute"), 0, 59) \
-        and isinstance(plan.get("weekdays"), list) and plan["weekdays"] and all(within(d, 1, 7) for d in plan["weekdays"])
+        and isinstance(plan.get("weekdays"), list) and plan["weekdays"] \
+        and all(within(d, 1, 7) for d in plan["weekdays"])
     every = isinstance(plan, dict) and isinstance(plan.get("every_minutes"), (int, float)) \
         and not isinstance(plan.get("every_minutes"), bool) and plan["every_minutes"] > 0
     if not (every or timed):

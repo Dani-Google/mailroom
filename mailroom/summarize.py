@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-
 from . import llm, prompts
+from .sources import Message
 from .text import error_line
 
 # lists; each received e-mail must end up in exactly one of them
 PLACES = ("action_items", "important", "fyi")
 
 
-def summarize(messages: list[dict], cfg: dict, singly: bool = False) -> dict:
+def summarize(messages: list[Message], cfg: dict, singly: bool = False) -> dict:
     """Result has keys per prompts.SCHEMA; each item refers to an e-mail by its position
     in `messages` (from 1), and that reference is verified. Received messages the model
     skipped are asked about once more, separately.
@@ -92,8 +92,5 @@ def _batches(texts: list[tuple[int, str]], budget: int) -> list[list[tuple[int, 
 
 def _classify(cfg: dict, system: str, user: str) -> dict:
     """Model reply as a dict; invalid JSON is retried once."""
-    for attempt in (1, 2):
-        data = llm.parse(llm.chat(cfg, system, user, prompts.SCHEMA))
-        if data is not None:
-            return data
-    raise SystemExit("Model dvakrát nevrátil platný JSON – zkuste jiný model.")
+    return llm.chat_json(cfg, system, user, prompts.SCHEMA,
+                         "Model dvakrát nevrátil platný JSON – zkuste jiný model.")

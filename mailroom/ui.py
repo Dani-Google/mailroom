@@ -4,23 +4,44 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import functools
 import json
 import sqlite3
 
 from . import config, feedback, jobs, meetings, notes, services
-from .store import BY_PRIORITY, CLOSABLE, RUN_DAY, SHOWN, get_meta, hidden_accounts, opened
+from .store import BY_PRIORITY, CLOSABLE, RUN_DAY, SHOWN, Scope, get_meta, opened
 from .sources import account_on
 from .text import excerpt, thread_title
+from .waiting import waiting_rows
 
 ITEM_SQL = ("SELECT i.id, i.kind, i.text, i.due, COALESCE(i.priority, 'normal') AS priority, i.status, "
-            f"i.status_at, i.closed_by, i.origin, i.replied_at, i.snoozed_until, i.kept_at, COALESCE(i.created_at, r.at) AS created, {RUN_DAY} AS day, m.sender, m.address, m.subject, "
+            "i.status_at, i.closed_by, i.origin, i.replied_at, i.snoozed_until, i.kept_at, "
+            f"COALESCE(i.created_at, r.at) AS created, {RUN_DAY} AS day, m.sender, m.address, m.subject, "
             "m.link, m.received, m.conversation, m.sent, t.state AS thread_state, i.quote, m.body, "
             # tasked = the e-mail already has a task (then no task can be made from the note)
             "EXISTS (SELECT 1 FROM items a WHERE a.kind = 'action' AND a.message_id = i.message_id) AS tasked "
             "FROM items i JOIN runs r ON r.id = i.run_id LEFT JOIN messages m ON m.id = i.message_id "
             "LEFT JOIN threads t ON t.conversation = m.conversation ")
 STATUSES = {"done": "done", "reopen": "open", "dismiss": "dismissed"}  # command → item status
+
+# Open lists both the UI and the MCP server show: (WHERE, ORDER BY). Sharing them keeps the two from
+# drifting apart; the UI puts its own keys in front of the order (FIRST).
+BY_DUE = "i.due IS NULL, i.due"
+OPEN_LISTS = {
+    "tasks": ("i.kind = 'action' AND i.status = 'open' AND i.snoozed_until IS NULL", f"{BY_DUE}, m.received DESC"),
+    # first those with a return date, then "until something happens in the thread"
+    "snoozed": ("i.kind = 'action' AND i.status = 'open' AND i.snoozed_until IS NOT NULL",
+                "i.snoozed_until = 'thread', i.snoozed_until"),
+    "promises": ("i.kind = 'promise' AND i.status = 'open'", f"{BY_DUE}, m.received DESC"),
+    "invites": ("i.kind = 'invite' AND i.status = 'open'", "i.due"),
+}
+# UI only: replied tasks last, then by priority; invitations without a date last
+FIRST = {"tasks": f"i.replied_at IS NOT NULL, {BY_PRIORITY}, ", "invites": "i.due IS NULL, "}
+
+
+def open_list(name: str, ui: bool = False) -> str:
+    """`<condition> ORDER BY <order>` of a shared open list (without WHERE, so a filter can go in front)."""
+    where, order = OPEN_LISTS[name]
+    return f"{where} ORDER BY {FIRST.get(name, '') if ui else ''}{order}"
 
 
 def state(cfg: dict, now: dt.datetime | None = None) -> dict:
@@ -33,38 +54,35 @@ def state(cfg: dict, now: dt.datetime | None = None) -> dict:
         notes.import_notes(db, cfg)
         note = notes.latest_note(cfg)
         names = account_names(cfg, db)
-        off = hidden_accounts(db, cfg)
-        shown = functools.partial(_visible_items, db, off=off)
-        actions = shown("WHERE i.kind = 'action' AND i.status = 'open' AND i.snoozed_until IS NULL "
-                        f"ORDER BY i.replied_at IS NOT NULL, {BY_PRIORITY}, i.due IS NULL, i.due, m.received DESC")
+        scope = Scope(db, cfg)
+
+        def shown(where: str, **params) -> list[dict]:
+            return item_rows(db, f"WHERE {SHOWN} AND {where}", scope.params(**params))
+
+        actions = shown(open_list("tasks", ui=True))
         for a in actions:  # no movement for long: the UI asks whether it still holds
             a["stale"] = max(a["created"], a["status_at"] or "", a["kept_at"] or "") <= stale
         return {
             "note": str(note) if note else None,
             "health": services.health(cfg, db),
-            "suggestions": feedback.suggestions(db, now, off),
+            "suggestions": feedback.suggestions(scope, now),
             "actions": actions,
-            # snoozed: first those with a return date, then "until something happens in the thread"
-            "snoozed": shown("WHERE i.kind = 'action' AND i.status = 'open' AND i.snoozed_until IS NOT NULL "
-                             "ORDER BY i.snoozed_until = 'thread', i.snoozed_until"),
+            "snoozed": shown(open_list("snoozed", ui=True)),
             # what I promised to whom in my sent mail; kept apart so it does not mix with tasks
-            "promises": shown("WHERE i.kind = 'promise' AND i.status = 'open' "
-                              "ORDER BY i.due IS NULL, i.due, m.received DESC"),
-            "invites": shown("WHERE i.kind = 'invite' AND i.status = 'open' ORDER BY i.due IS NULL, i.due"),
-            "waiting": [dict(r, late=r["sent_at"] <= late) for r in db.execute(
-                "SELECT w.* FROM waiting w LEFT JOIN messages m ON m.id = w.message_id "
-                f"WHERE w.status = 'open' AND {SHOWN} ORDER BY w.sent_at", (off,))],
-            "meetings": meetings.stored(db, now, off),
-            "upcoming": shown("WHERE i.kind = 'date' AND substr(i.due, 1, 10) >= ? "
-                              "GROUP BY i.due, i.text ORDER BY i.due LIMIT 20", today),
-            "important": shown(f"WHERE i.kind = 'important' AND r.at >= ? ORDER BY {BY_PRIORITY}, "
-                               "m.received DESC LIMIT 20", f"{now.date() - dt.timedelta(days=2)}"),
+            "promises": shown(open_list("promises", ui=True)),
+            "invites": shown(open_list("invites", ui=True)),
+            "waiting": [dict(r, late=r["sent_at"] <= late)
+                        for r in waiting_rows(db, f"{SHOWN} ORDER BY w.sent_at", scope.params())],
+            "meetings": meetings.stored(scope, now),
+            "upcoming": shown("i.kind = 'date' AND substr(i.due, 1, 10) >= :today "
+                              "GROUP BY i.due, i.text ORDER BY i.due LIMIT 20", today=today),
+            "important": shown(f"i.kind = 'important' AND r.at >= :since ORDER BY {BY_PRIORITY}, "
+                               "m.received DESC LIMIT 20", since=f"{now.date() - dt.timedelta(days=2)}"),
             # everything from the last week (and all open tasks) for the per-conversation view
-            "recent": shown(f"WHERE i.status != 'dismissed' AND (r.at >= ? OR (i.kind IN {CLOSABLE} "
+            "recent": shown(f"i.status != 'dismissed' AND (r.at >= :since OR (i.kind IN {CLOSABLE} "
                             "AND i.status = 'open')) ORDER BY m.received DESC, i.id",
-                            f"{now.date() - dt.timedelta(days=7)}"),
-            "done": shown(f"WHERE i.kind IN {CLOSABLE} AND i.status != 'open' "
-                          "ORDER BY i.status_at DESC LIMIT 15"),
+                            since=f"{now.date() - dt.timedelta(days=7)}"),
+            "done": shown(f"i.kind IN {CLOSABLE} AND i.status != 'open' ORDER BY i.status_at DESC LIMIT 15"),
             "rules": [dict(r) for r in db.execute("SELECT * FROM rules ORDER BY id DESC")],
             "quality": feedback.quality(db, now),
             "accounts": accounts(cfg, names),
@@ -98,14 +116,9 @@ def set_account(cfg: dict, name: str, on: bool) -> dict:
     return {"name": name, "on": on}
 
 
-def _visible_items(db: sqlite3.Connection, where: str, *args, off: str) -> list[dict]:
-    """Like _items, but without items from disabled accounts (`off`)."""
-    return _items(db, where.replace("WHERE ", f"WHERE {SHOWN} AND ", 1), off, *args)
-
-
-def _items(db: sqlite3.Connection, where: str, *args) -> list[dict]:
-    """Items with details of the e-mail and thread they come from."""
-    rows = [dict(r) for r in db.execute(ITEM_SQL + where, args)]
+def item_rows(db: sqlite3.Connection, where: str, params=()) -> list[dict]:
+    """Items with details of the e-mail and thread they come from; `where` = `WHERE … [ORDER BY …]`."""
+    rows = [dict(r) for r in db.execute(ITEM_SQL + where, params)]
     for r in rows:
         r["thread"] = thread_title(r["subject"])
         r["excerpt"] = excerpt(r.pop("body"), r["quote"])  # the UI would only carry the whole body needlessly
@@ -123,33 +136,41 @@ def set_status(cfg: dict, item_id: int, status: str) -> None:
     now = dt.datetime.now().astimezone().isoformat()
     with _task(cfg, item_id) as (db, row):
         with db:
-            _remember(db, row)
-            db.execute("UPDATE items SET status = ?, status_at = ?, closed_by = 'user', replied_at = NULL, "
-                       "snoozed_until = NULL, kept_at = ? WHERE id = ?",
-                       (status, now, now if status == "open" else row["kept_at"], item_id))
-            if status == "open":
-                feedback.forget(db, item_id)
-            elif row["origin"] != "user":  # a task you made yourself says nothing about the model
-                feedback.record(db, item_id, "action" if status == "done" else "other")
+            _set_status(db, row, status, now)
+
+
+def _set_status(db: sqlite3.Connection, row, status: str, now: str) -> None:
+    """set_status on a row from _task. The caller holds the transaction."""
+    _remember(db, row)
+    db.execute("UPDATE items SET status = ?, status_at = ?, closed_by = 'user', replied_at = NULL, "
+               "snoozed_until = NULL, kept_at = ? WHERE id = ?",
+               (status, now, now if status == "open" else row["kept_at"], row["id"]))
+    if status == "open":
+        feedback.forget(db, row["id"])
+    elif row["origin"] != "user":  # a task you made yourself says nothing about the model
+        feedback.record(db, row["id"], "action" if status == "done" else "other")
 
 
 def set_many(cfg: dict, item_ids: list[int], command: str) -> None:
-    """Status (or "undo") of several items at once – "whole thread done". First checks that
-    all of them exist, so that not just a part changes; items already in the target status are skipped
-    so their earlier "undo" stays."""
+    """Status (or "undo") of several items at once – "whole thread done". One transaction: when any of
+    them does not exist, nothing changes. Items already in the target status are skipped so their earlier
+    "undo" stays. The note of each affected day is regenerated once, at the end."""
+    now = dt.datetime.now().astimezone().isoformat()
+    days = set()
     with opened() as db:
-        rows = {r["id"]: r for r in db.execute(
-            f"SELECT id, status, undo FROM items WHERE kind IN {CLOSABLE} AND id IN ({','.join('?' * len(item_ids))})",
-            item_ids)}
-    missing = [i for i in item_ids if i not in rows]
-    if missing:
-        raise SystemExit(f"Úkol {missing[0]} neexistuje.")
-    for item_id in item_ids:
-        if command == "undo":
-            if rows[item_id]["undo"]:
-                undo(cfg, item_id)
-        elif rows[item_id]["status"] != STATUSES[command]:
-            set_status(cfg, item_id, STATUSES[command])
+        notes.import_notes(db, cfg)
+        with db:
+            for item_id in item_ids:
+                with _task(cfg, item_id, db=db) as (_, row):
+                    if command == "undo" and row["undo"]:
+                        _undo(db, row)
+                    elif command != "undo" and row["status"] != STATUSES[command]:
+                        _set_status(db, row, STATUSES[command], now)
+                    else:
+                        continue
+                    days.add(row["day"])
+        for day in sorted(days):
+            notes.export_day(db, cfg, day)
 
 
 def _remember(db: sqlite3.Connection, row) -> None:
@@ -165,15 +186,20 @@ def undo(cfg: dict, item_id: int) -> None:
     with _task(cfg, item_id) as (db, row):
         if not row["undo"]:
             raise SystemExit("U této položky není co vracet.")
-        before = json.loads(row["undo"])
         with db:
-            db.execute(f"UPDATE items SET {', '.join(f'{key} = ?' for key in UNDOABLE)}, undo = NULL WHERE id = ?",
-                       [before.get(key) for key in UNDOABLE] + [item_id])
-            db.execute("DELETE FROM feedback WHERE item_id = ?", (item_id,))
-            if before.get("feedback"):
-                verdict = before["feedback"]
-                db.execute(f"INSERT INTO feedback ({', '.join(verdict)}) VALUES ({', '.join('?' * len(verdict))})",
-                           list(verdict.values()))
+            _undo(db, row)
+
+
+def _undo(db: sqlite3.Connection, row) -> None:
+    """undo on a row from _task that has something to undo. The caller holds the transaction."""
+    before = json.loads(row["undo"])
+    db.execute(f"UPDATE items SET {', '.join(f'{key} = ?' for key in UNDOABLE)}, undo = NULL WHERE id = ?",
+               [before.get(key) for key in UNDOABLE] + [row["id"]])
+    db.execute("DELETE FROM feedback WHERE item_id = ?", (row["id"],))
+    if before.get("feedback"):
+        verdict = before["feedback"]
+        db.execute(f"INSERT INTO feedback ({', '.join(verdict)}) VALUES ({', '.join('?' * len(verdict))})",
+                   list(verdict.values()))
 
 
 def keep(cfg: dict, item_id: int) -> None:
@@ -188,17 +214,23 @@ def keep(cfg: dict, item_id: int) -> None:
 
 
 @contextlib.contextmanager
-def _task(cfg: dict, item_id: int, kinds: tuple = ("action", "invite", "promise")):
-    """Task (or invitation) to edit: takes over ticks from the notes, yields (database, row)
-    and after the edit regenerates the note of its day."""
-    with opened() as db:
-        notes.import_notes(db, cfg)
-        row = db.execute(f"SELECT i.*, {RUN_DAY} AS day FROM items i JOIN runs r ON r.id = i.run_id WHERE i.id = ? "
-                         f"AND i.kind IN ({','.join('?' * len(kinds))})", (item_id, *kinds)).fetchone()
-        if not row:
-            raise SystemExit(f"Úkol {item_id} neexistuje.")
-        yield db, row
-        notes.export_day(db, cfg, row["day"])
+def _task(cfg: dict, item_id: int, kinds: tuple = ("action", "invite", "promise"),
+          db: sqlite3.Connection | None = None):
+    """Task (or invitation) to edit: yields (database, row). On its own it opens the database, takes over
+    ticks from the notes first and regenerates the note of the item's day after the edit. Given an open `db`
+    (several items in one transaction), the notes are left to the caller."""
+    if db is None:
+        with opened() as db:
+            notes.import_notes(db, cfg)
+            with _task(cfg, item_id, kinds, db) as (_, row):
+                yield db, row
+            notes.export_day(db, cfg, row["day"])
+        return
+    row = db.execute(f"SELECT i.*, {RUN_DAY} AS day FROM items i JOIN runs r ON r.id = i.run_id WHERE i.id = ? "
+                     f"AND i.kind IN ({','.join('?' * len(kinds))})", (item_id, *kinds)).fetchone()
+    if not row:
+        raise SystemExit(f"Úkol {item_id} neexistuje.")
+    yield db, row
 
 
 def snooze(cfg: dict, item_id: int, until: str) -> None:

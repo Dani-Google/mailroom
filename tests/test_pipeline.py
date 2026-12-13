@@ -1,15 +1,27 @@
 """The whole run: what is picked from Mail, what is remembered and what happens when something fails."""
+import contextlib
 import datetime as dt
+import io
 import unittest
 
 from helpers import NOW, PipelineCase, invitation, mail
-from mailroom import agent, cli, llm, mailbox, notes, pipeline, services, store, ui
+from mailroom import agent, backup, cli, llm, mailbox, notes, pipeline, services, store, ui
 
 HOUR = dt.timedelta(hours=1)
 DAY = dt.timedelta(days=1)
 
 
 class Collect(PipelineCase):
+    def test_dry_run_prints_what_the_model_would_get_and_stores_nothing(self):
+        recent = int((dt.datetime.now().astimezone() - NOW).total_seconds() // 60) - 30   # half an hour ago
+        self.inbox = [mail(1, subject="Preview me", minutes=recent)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            pipeline.run(self.cfg, None, dry_run=True)
+        self.assertIn("Subject: Preview me", out.getvalue())
+        self.assertEqual((self.prompts, self.items()), ([], []))
+        self.assertIsNone(store.get_meta(self.db, "last_run"))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM seen").fetchone()[0], 0)
+
     def test_question_in_sent_mail_is_tracked_without_new_received_mail(self):
         self.inbox = [mail(1, subject="Old", minutes=-600)]
         self.run_at(NOW)
@@ -175,7 +187,7 @@ class Failures(PipelineCase):
             self.run_cli(NOW + dt.timedelta(minutes=minute))
         self.assertEqual([title for title, _ in self.notified].count("Mailroom failed"), 1)
         self.assertEqual(len(self.prompts), 1)
-        self.assertTrue(store.backups())                                         # backup ran anyway
+        self.assertTrue(backup.backups())                                         # backup ran anyway
 
     def test_failing_model_is_not_called_every_minute(self):
         self.cfg["model_gap_minutes"] = 5

@@ -16,7 +16,8 @@ import re
 import sqlite3
 
 from . import mailbox
-from .store import RUN_DAY, SHOWN, close_item, get_meta, hidden_accounts, set_meta
+from .sources import Message
+from .store import RUN_DAY, SHOWN, Scope, close_item, get_meta, set_meta
 from .text import fold, has_passed, thread_title
 
 # subject of a reply to an invitation, as Mail/Outlook sends it
@@ -28,7 +29,7 @@ TOUCHED = ("max(COALESCE(i.created_at, r.at), COALESCE(i.status_at, COALESCE(i.c
 
 # ---- tasks ------------------------------------------------------------------
 
-def mark_replied(db: sqlite3.Connection, sent: list[dict]) -> set[str]:
+def mark_replied(db: sqlite3.Connection, sent: list[Message]) -> set[str]:
     """You replied in the thread → open tasks from older received messages of the thread get
     the "replied" mark. Whether that makes the task done is up to the user. A reply older than their
     "still stands" (kept_at) does not count – they already decided on that."""
@@ -162,7 +163,7 @@ def wake_threads(db: sqlite3.Connection, conversations: set[int]) -> None:
 
 # ---- invitations ------------------------------------------------------------
 
-def close_invites(db: sqlite3.Connection, sent: list[dict], now: dt.datetime) -> set[str]:
+def close_invites(db: sqlite3.Connection, sent: list[Message], now: dt.datetime) -> set[str]:
     """An invitation stops waiting when a reply to it was sent (Accepted:/Declined:/Tentative:), or
     when the meeting has passed. One reply belongs to one invitation: the one from the same thread, otherwise
     the newest older invitation with the same title from the person the reply goes to. An invitation
@@ -207,15 +208,15 @@ def cancel_invites(db: sqlite3.Connection, m: dict, now: dt.datetime) -> set[str
 
 # ---- stale tasks --------------------------------------------------------------
 
-def stale_tasks(db: sqlite3.Connection, cfg: dict, now: dt.datetime) -> list[sqlite3.Row]:
+def stale_tasks(scope: Scope, now: dt.datetime) -> list[sqlite3.Row]:
     """Open tasks nothing happened to for `stale_days` and nobody has asked about yet.
     Marks them as asked and returns them. ("Still open" on a task refreshes its last-change date.)"""
-    limit = (now - dt.timedelta(days=cfg["stale_days"])).isoformat()
+    db, limit = scope.db, (now - dt.timedelta(days=scope.cfg["stale_days"])).isoformat()
     rows = db.execute(
         "SELECT i.id, i.text, m.sender FROM items i JOIN runs r ON r.id = i.run_id "
         "LEFT JOIN messages m ON m.id = i.message_id WHERE i.kind = 'action' AND i.status = 'open' "
-        f"AND i.snoozed_until IS NULL AND {TOUCHED} <= ? AND (i.asked_at IS NULL OR i.asked_at < {TOUCHED}) "
-        f"AND {SHOWN}", (limit, hidden_accounts(db, cfg))).fetchall()
+        f"AND i.snoozed_until IS NULL AND {TOUCHED} <= :limit AND (i.asked_at IS NULL OR i.asked_at < {TOUCHED}) "
+        f"AND {SHOWN}", scope.params(limit=limit)).fetchall()
     with db:
         for r in rows:
             db.execute("UPDATE items SET asked_at = ? WHERE id = ?", (now.isoformat(), r["id"]))
