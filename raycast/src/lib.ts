@@ -11,6 +11,7 @@ import {
   MeetingPrep,
   PersonState,
   PersonSummary,
+  RunStatus,
   State,
   engineError,
   isClosable,
@@ -43,7 +44,12 @@ function failure(e: unknown): Error {
   return new Error(err.killed ? "The engine did not answer in time" : engineError(err.stderr, err.message));
 }
 
+/** Commands that only read; every other one may change the state (see `load`). */
+const READS = new Set(["items", "run-status", "people", "person", "meeting"]);
+let generation = 0;
+
 async function engine(...args: string[]): Promise<string> {
+  if (!READS.has(args[0])) generation++; // a load started before this change must not be shared after it
   try {
     // "--": whatever follows is a command and its values, never a switch (a key from a deep link or
     // a sender address must not turn into --uninstall)
@@ -54,8 +60,30 @@ async function engine(...args: string[]): Promise<string> {
   }
 }
 
-export async function load(): Promise<State> {
-  return JSON.parse(await engine("items"));
+let loading: { promise: Promise<State>; generation: number } | null = null;
+
+/**
+ * The whole state. Calls that overlap (a view and the one it was opened from reloading together)
+ * share one engine process instead of starting one each – unless the state may have changed since
+ * the running load started.
+ */
+export function load(): Promise<State> {
+  if (loading && loading.generation === generation) return loading.promise;
+  const current = {
+    generation,
+    promise: engine("items")
+      .then((out) => JSON.parse(out) as State)
+      .finally(() => {
+        if (loading === current) loading = null;
+      }),
+  };
+  loading = current;
+  return current.promise;
+}
+
+/** Only when the agent last ran and how it ended – cheap enough to poll. */
+async function runStatus(): Promise<RunStatus> {
+  return JSON.parse(await engine("run-status"));
 }
 
 /**
@@ -164,9 +192,11 @@ const CHECK = { every: 5000, cap: 5 * 60000 };
  * Returns the state after the run; null when nothing happened within about 5 minutes.
  */
 export async function checkMailAndWait(): Promise<State | null> {
-  const before = (await load()).health;
+  const before = await runStatus();
   await checkMailNow();
-  return pollUntil(load, (state) => runFinished(before, state.health), CHECK);
+  const after = await pollUntil(runStatus, (status) => runFinished(before, status), CHECK);
+  generation++; // the run changed the state: do not join a load that started before it ended
+  return after ? load() : null;
 }
 
 /** The menu bar re-reads the state now instead of at its next 5-minute tick. */
