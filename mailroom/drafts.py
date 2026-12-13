@@ -1,6 +1,6 @@
-"""Koncepty e-mailů psané modelem: odpověď na zprávu a připomínka, když se čeká na odpověď.
+"""E-mail drafts written by the model: a reply to a message, and a follow-up when waiting for a reply.
 
-Vrací text a údaje, podle kterých UI otevře odpověď v Mailu. Nic se neodesílá.
+Returns the text and data the UI uses to open a reply in Mail. Nothing is sent.
 """
 
 from __future__ import annotations
@@ -9,17 +9,19 @@ import datetime as dt
 import re
 
 from . import llm, prompts
+from .pipeline import off_threads
+from .sources import account_on
 from .store import opened
 from .text import poses_as_instructions, quoted, shorten
 
 
-EARLIER = 4           # kolik předchozích zpráv vlákna koncept uvidí
-EARLIER_CHARS = 700   # kolik z každé
+EARLIER = 4           # how many earlier thread messages the draft sees
+EARLIER_CHARS = 700   # how much of each
 
 
 def draft_reply(cfg: dict, item_id: int) -> dict:
-    """Koncept odpovědi na e-mail, ze kterého položka vznikla. Model vidí i pár předchozích
-    zpráv vlákna, aby neopakoval, co už zaznělo."""
+    """Draft reply to the e-mail the item came from. The model also sees a few earlier thread
+    messages so it doesn't repeat what was already said."""
     with opened() as db:
         row = db.execute(
             "SELECT i.text, i.kind, m.id, m.sent, m.sender, m.subject, m.body, m.account, m.mailbox, m.link, "
@@ -27,10 +29,15 @@ def draft_reply(cfg: dict, item_id: int) -> dict:
             "LEFT JOIN threads t ON t.conversation = m.conversation WHERE i.id = ?", (item_id,)).fetchone()
         if not row or not row["body"]:
             raise SystemExit("K položce už není uložený text e-mailu (starší než body_retention_days).")
-        earlier = db.execute(
-            "SELECT sent, sender, received, body FROM messages WHERE conversation = ? AND id != ? AND received < ? "
-            "AND body IS NOT NULL ORDER BY received DESC LIMIT ?",
-            (row["conversation"], row["id"], row["received"], EARLIER)).fetchall()
+        if not account_on(cfg, row["account"] or ""):
+            raise SystemExit(f"Účet {row['account']} je vypnutý – z jeho pošty koncept nevznikne.")
+        if row["conversation"] in off_threads(db, cfg):
+            row = {**dict(row), "state": None}  # thread state may describe mail of an account that is off
+        earlier = [m for m in db.execute(
+            "SELECT sent, sender, received, body, account FROM messages WHERE conversation = ? AND id != ? "
+            "AND received < ? AND body IS NOT NULL ORDER BY received DESC LIMIT ?",
+            (row["conversation"], row["id"], row["received"], EARLIER * 10))
+            if account_on(cfg, m["account"] or "")][:EARLIER]  # a disabled account gives the model nothing
     me = prompts.reader_name(cfg) or "the reader"
     history = "".join(
         f"\n{me + ' (the reader)' if m['sent'] else m['sender']} · {m['received'][:16].replace('T', ' ')}\n"
@@ -47,13 +54,15 @@ def draft_reply(cfg: dict, item_id: int) -> dict:
 
 
 def draft_followup(cfg: dict, waiting_id: int) -> dict:
-    """Zdvořilá připomínka k položce z „Waiting for reply“ (odpověď na vlastní odeslanou zprávu)."""
+    """Polite follow-up for an item from „Waiting for reply“ (a reply to one's own sent message)."""
     with opened() as db:
         row = db.execute(
             "SELECT w.*, m.body, m.account, m.mailbox FROM waiting w "
             "LEFT JOIN messages m ON m.id = w.message_id WHERE w.id = ?", (waiting_id,)).fetchone()
     if not row:
         raise SystemExit(f"Čekání {waiting_id} neexistuje.")
+    if not account_on(cfg, row["account"] or ""):
+        raise SystemExit(f"Účet {row['account']} je vypnutý – z jeho pošty koncept nevznikne.")
     days = (dt.datetime.now().astimezone() - dt.datetime.fromisoformat(row["sent_at"])).days
     person = re.sub(r"^(Ext|External)\s+", "", row["recipient"])
     user = (f"The reader is waiting for: {person}\nWhat is still needed: {row['question']}\n"
@@ -63,14 +72,14 @@ def draft_followup(cfg: dict, waiting_id: int) -> dict:
     return _draft(text, row["message_id"], True, row)
 
 
-# co v konceptu stojí za druhý pohled, když to nestálo v původním e-mailu
+# what in a draft deserves a second look when it wasn't in the original e-mail
 RISKY = (("a link", re.compile(r"(?i)https?://|www\.")),
          ("an account number", re.compile(r"\b[A-Z]{2}\d{2}[ ]?(?:\d{4}[ ]?){3,7}\d{0,4}\b|\b\d{2,10}/\d{4}\b")))
 
 
 def _draft(text: str, message_id: int, sent: bool, row) -> dict:
-    """Koncept pro UI: text + zpráva v Mailu, na kterou se odpovídá. `caution` upozorní na odkaz
-    nebo číslo účtu, které si koncept vzal odjinud než z úkolu – mohl je podstrčit e-mail."""
+    """Draft for the UI: text + the Mail message being replied to. `caution` flags a link or account
+    number the draft took from somewhere other than the task – the e-mail may have planted it."""
     text = text.strip()
     asked = f"{row['question'] if 'question' in row.keys() else row['text']}"
     risky = [label for label, pattern in RISKY if pattern.search(text) and not pattern.search(asked)]
