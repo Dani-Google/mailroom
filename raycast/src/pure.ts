@@ -1,5 +1,6 @@
 // Logic without Raycast imports, so it can be tested with plain `node --test`.
 
+import { snoozedUntil } from "./dates";
 import type { Draft, Health, Item, Meeting, Person, Quality, Rule, RunStatus, State, Waiting } from "./types";
 
 export type * from "./types";
@@ -28,11 +29,22 @@ export function until(iso: string, now = Date.now()): string {
 export const hasStarted = (meeting: Pick<Meeting, "start">, now = Date.now()) =>
   new Date(meeting.start).getTime() <= now;
 
+/** A meeting with something open with its attendees: tasks, or replies the reader waits for. */
+export const hasOpen = (meeting: Pick<Meeting, "actions" | "waiting">) =>
+  meeting.actions.length > 0 || meeting.waiting.length > 0;
+
+/** What is open before a meeting, each part on its own ("2 open", "waiting on 1"); nothing that is zero. */
+export const meetingOpen = (meeting: Pick<Meeting, "actions" | "waiting">) => [
+  ...(meeting.actions.length ? [`${meeting.actions.length} open`] : []),
+  ...(meeting.waiting.length ? [`waiting on ${meeting.waiting.length}`] : []),
+];
+
+/** "2 open · waiting on 1"; empty when nothing is open. */
+export const meetingSummary = (meeting: Pick<Meeting, "actions" | "waiting">) => meetingOpen(meeting).join(" · ");
+
 /** The menu bar's "Next meeting": the first not yet started one within `within` ms with something open. */
 export const nextMeeting = (meetings: Meeting[] | undefined, now = Date.now(), within = 3 * 3600000) =>
-  (meetings ?? []).find(
-    (m) => (m.actions.length || m.waiting.length) && !hasStarted(m, now) && new Date(m.start).getTime() - now < within,
-  );
+  (meetings ?? []).find((m) => hasOpen(m) && !hasStarted(m, now) && new Date(m.start).getTime() - now < within);
 
 export const days = (iso: string, now = Date.now()) => Math.floor((now - new Date(iso).getTime()) / 86400000);
 
@@ -63,6 +75,10 @@ export const isStale = (item: Pick<Item, "kind" | "status" | "stale">) =>
 
 /** They wrote back, but it did not answer the question – the reader still waits. */
 export const noAnswer = (waiting: Pick<Waiting, "replied_at">) => !!waiting.replied_at;
+
+/** Waiting rows of another view as the main state has them: it alone says which are `late`. */
+export const withLate = (waiting: Waiting[], state: Pick<State, "waiting"> | undefined): Waiting[] =>
+  waiting.map((w) => state?.waiting.find((x) => x.id === w.id) ?? w);
 
 /** Items of another view with what only the main state's `actions` say about them: which are stale. */
 export const withStale = (items: Item[], actions: Item[] | undefined): Item[] =>
@@ -133,6 +149,30 @@ export function undoOf(command: string): "undo" | "rewait" | null {
   return command === "unwait" ? "rewait" : null;
 }
 
+export type CheckOutcome = { ok: boolean; title: string; message: string | null };
+
+/** How "check mail now" ended, by the state after the agent's run (null = no run ended in time). */
+export function checkOutcome(state: { health: Pick<Health, "last_error"> } | null): CheckOutcome {
+  if (!state) {
+    return {
+      ok: false,
+      title: "No result after 5 minutes",
+      message: "The agent may still be running – see Mailroom Status",
+    };
+  }
+  const error = state.health.last_error;
+  return error
+    ? { ok: false, title: "Mail check failed", message: error }
+    : { ok: true, title: "Mail checked", message: null };
+}
+
+/** What went wrong, as text: the message of an Error (or of anything that has one), else the value itself. */
+export function errorText(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === "object" && e !== null && "message" in e) return String(e.message);
+  return String(e);
+}
+
 /** Problems to show on top: a failed load (the rest is then stale), otherwise what health reports. */
 export function problemsOf(health: Pick<Health, "problems"> | undefined, error?: Error): string[] {
   return error ? [`The state cannot be loaded: ${error.message}`] : (health?.problems ?? []);
@@ -153,7 +193,6 @@ export function reviewPath(stdout: string): string | null {
   return /^Hotovo:\s*(\S.*?)\s*$/m.exec(stdout)?.[1] ?? null;
 }
 
-/** A multi-line message on one line (list rows, HUD). */
 /**
  * Text from a mail (subject, error text quoting it) as plain text inside Markdown: one line with
  * every character that starts markup escaped, so it cannot render as an image (which would be
@@ -179,6 +218,7 @@ export function noLinks(text: string): string {
 /** Markdown written by the engine (see mdText) back as the plain text it stands for. */
 export const mdPlain = (markdown: string) => markdown.replace(/\\([\\`*_[\]<>|~#&!])/g, "$1");
 
+/** A multi-line message on one line (list rows, HUD). */
 export const oneLine = (text: string) => text.trim().replace(/\s*\n\s*/g, " ");
 
 /** Search keywords for a row: the texts and their words (Raycast matches a keyword from its start). */
@@ -351,6 +391,42 @@ export function itemMarkdown(item: Pick<Item, "text" | "quote" | "thread_state" 
   ]
     .filter(Boolean)
     .join("\n\n");
+}
+
+/** What a tag says by its color: rows.tsx gives each tone its color. */
+export type Tone = "snoozed" | "replied" | "stale" | "promised" | "closed" | "urgent" | "dated";
+export type Tag = { value: string; tone: Tone; tooltip?: string };
+
+const CLOSED_BY = { reply: "replied", unflag: "unflagged", expired: "past", cancelled: "cancelled" };
+
+/** What is known about an item as labels: beside its row, and in its detail pane. */
+export function itemTags(item: Item, now = Date.now()): Tag[] {
+  const tags: (Tag | false)[] = [
+    isSnoozed(item) && {
+      value: snoozedUntil(item.snoozed_until!, new Date(now)),
+      tone: "snoozed",
+      tooltip: "Snoozed – ↵ wakes it now",
+    },
+    isReplied(item) && {
+      value: "replied",
+      tone: "replied",
+      tooltip: `You replied ${ago(item.replied_at, now)} – is it done?`,
+    },
+    isStale(item) && {
+      value: "still relevant?",
+      tone: "stale",
+      tooltip: "Open for a long time without change – ⌘S keeps it, ↵ or ⌘D closes it",
+    },
+    isPromise(item) && { value: "promised", tone: "promised", tooltip: "You promised it in a mail you sent" },
+    !!item.closed_by && item.closed_by !== "user" && { value: CLOSED_BY[item.closed_by], tone: "closed" },
+    item.priority === "high" && { value: "high", tone: "urgent" },
+    !!item.due && {
+      value: item.due,
+      tone: overdue(item, new Date(now).toLocaleDateString("sv")) ? "urgent" : "dated",
+      tooltip: "Has a date – ⇧⌘C adds it to Calendar",
+    },
+  ];
+  return tags.filter((t) => t !== false);
 }
 
 /** A row of a list grouped by thread: `first` = the first row of its thread there. */

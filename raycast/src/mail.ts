@@ -1,7 +1,21 @@
 import { Toast, showToast } from "@raycast/api";
 import { useCachedPromise } from "@raycast/utils";
 import { SHARED_KEYS } from "./keys";
-import { Person, State, checkMailAndWait, load, refreshMenu } from "./lib";
+import { Person, State, checkMailAndWait, checkOutcome, errorText, load, refreshMenu } from "./lib";
+
+/**
+ * A failure in a view, as a toast: `title` and what went wrong. `toast` = the one that showed the
+ * progress; it turns into the failure instead of a second toast. (The menu bar reports with a HUD.)
+ */
+export async function reportFailure(title: string, e: unknown, toast?: Toast): Promise<void> {
+  if (!toast) {
+    await showToast({ style: Toast.Style.Failure, title, message: errorText(e) });
+    return;
+  }
+  toast.style = Toast.Style.Failure;
+  toast.title = title;
+  toast.message = errorText(e);
+}
 
 export type Undo = { title: string; job: () => Promise<unknown> };
 /**
@@ -40,19 +54,17 @@ export async function checkMail(refresh: () => void): Promise<void> {
   checking = true;
   const toast = await showToast({ style: Toast.Style.Animated, title: "Checking mail…" });
   try {
-    const state = await checkMailAndWait();
-    const error = state?.health.last_error;
-    if (!state) {
-      const message = "The agent may still be running – see Mailroom Status";
-      await showToast({ style: Toast.Style.Failure, title: "No result after 5 minutes", message });
-    } else if (error) {
-      await showToast({ style: Toast.Style.Failure, title: "Mail check failed", message: error });
-    } else {
+    const outcome = checkOutcome(await checkMailAndWait());
+    if (outcome.ok) {
       toast.style = Toast.Style.Success;
-      toast.title = "Mail checked";
+      toast.title = outcome.title;
+    } else {
+      toast.style = Toast.Style.Failure;
+      toast.title = outcome.title;
+      toast.message = outcome.message ?? undefined;
     }
   } catch (e) {
-    await showToast({ style: Toast.Style.Failure, title: "Could not check mail", message: (e as Error).message });
+    await reportFailure("Could not check mail", e, toast);
   } finally {
     checking = false;
     refresh();
@@ -71,7 +83,7 @@ export function useMail(onChange?: () => void): Mail {
     try {
       await mutate(job());
     } catch (e) {
-      await showToast({ style: Toast.Style.Failure, title: "Failed", message: (e as Error).message });
+      await reportFailure("Failed", e);
       return;
     }
     onChange?.();

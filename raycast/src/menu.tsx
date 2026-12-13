@@ -2,18 +2,18 @@ import { Color, Icon, LaunchType, MenuBarExtra, launchCommand, showHUD } from "@
 import { useCachedPromise, useCachedState } from "@raycast/utils";
 import { useState } from "react";
 import { draft } from "./draft";
-import { Verb, failed, go, promised, snoozed, upcoming } from "./menu-quiet";
+import { ItemSubmenu, Verb, failed, go, hud, menuSteps, promised, snoozed, upcoming } from "./menu-quiet";
 import {
   Item,
   Launch,
   ago,
   checkMailAndWait,
+  checkOutcome,
   days,
   digestLine,
-  isReplied,
   isStale,
-  itemIcon,
   load,
+  meetingSummary,
   menuBadge,
   nextMeeting,
   noteUrl,
@@ -26,6 +26,7 @@ import {
   undoOf,
   until,
 } from "./lib";
+import { waitingSteps } from "./plan";
 
 /** The last change made from the menu; offered as "Undo" for a while (a menu has no toast to put it in). */
 type Change = { label: string; undo: Verb; id: number; at: number };
@@ -71,10 +72,8 @@ export default function Command() {
     setChecking(true);
     try {
       await showHUD("Checking mail…");
-      const state = await checkMailAndWait();
-      const error = state?.health.last_error;
-      if (!state) await showHUD("Mail check: no result after 5 minutes – see Status");
-      else if (error) await showHUD(`Mail check failed: ${short(oneLine(error), 140)}`);
+      const outcome = checkOutcome(await checkMailAndWait());
+      if (!outcome.ok) await hud(outcome.title, outcome.message);
     } catch (e) {
       await failed("Could not check mail", e);
     } finally {
@@ -84,24 +83,13 @@ export default function Command() {
   };
 
   const actionMenu = (a: Item) => (
-    <MenuBarExtra.Submenu key={a.id} title={short(a.text)} icon={itemIcon(a)}>
-      {a.link && <MenuBarExtra.Item title="Open in Mail" icon={Icon.Envelope} onAction={go(a.link)} />}
-      {a.link && (
-        <MenuBarExtra.Item title="Draft Reply" icon={Icon.Pencil} onAction={() => draft("draft", a.id, false)} />
-      )}
-      <MenuBarExtra.Item
-        title="Mark Done"
-        icon={Icon.CheckCircle}
-        onAction={act("done", a.id, `Done · ${short(a.text, 40)}`)}
-      />
-      {(isReplied(a) || isStale(a)) && (
-        <MenuBarExtra.Item title="Still Open" icon={Icon.Circle} onAction={act("keep", a.id)} />
-      )}
-      <MenuBarExtra.Item
-        title="Not a Task"
-        icon={Icon.XMarkCircle}
-        onAction={act("dismiss", a.id, `Not a task · ${short(a.text, 40)}`)}
-      />
+    <ItemSubmenu
+      key={a.id}
+      item={a}
+      title={short(a.text)}
+      acts={["close", "mail", "draft", "keep", "dismiss"]}
+      act={act}
+    >
       <MenuBarExtra.Section>
         {a.sender && <MenuBarExtra.Item title={short(a.sender, 50)} icon={Icon.Person} />}
         <MenuBarExtra.Item title={short(a.thread, 50)} icon={Icon.Bubble} />
@@ -109,7 +97,7 @@ export default function Command() {
         {isStale(a) && <MenuBarExtra.Item title="Open for a long time – still relevant?" icon={Icon.Clock} />}
         {a.due && <MenuBarExtra.Item title={`Due ${a.due}${overdue(a) ? " · overdue" : ""}`} icon={Icon.Calendar} />}
       </MenuBarExtra.Section>
-    </MenuBarExtra.Submenu>
+    </ItemSubmenu>
   );
 
   return (
@@ -149,12 +137,7 @@ export default function Command() {
         <MenuBarExtra.Section title="Next meeting">
           <MenuBarExtra.Item
             title={`${until(meeting.start)} · ${short(meeting.title, 40)}`}
-            subtitle={[
-              meeting.actions.length ? `${meeting.actions.length} open` : "",
-              meeting.waiting.length ? `waiting on ${meeting.waiting.length}` : "",
-            ]
-              .filter(Boolean)
-              .join(" · ")}
+            subtitle={meetingSummary(meeting)}
             icon={{ source: Icon.TwoPeople, tintColor: Color.Blue }}
             onAction={() => show("actions", { meeting: meeting.key })}
           />
@@ -171,25 +154,13 @@ export default function Command() {
       {!!invites.length && (
         <MenuBarExtra.Section title="Invitations to answer">
           {invites.map((i) => (
-            <MenuBarExtra.Submenu
+            <ItemSubmenu
               key={i.id}
+              item={i}
               title={`${i.due ? i.due.slice(5) + "  " : ""}${short(i.text, 50)}`}
-              icon={itemIcon(i)}
-            >
-              {i.link && (
-                <MenuBarExtra.Item title="Open in Mail to Respond" icon={Icon.Envelope} onAction={go(i.link)} />
-              )}
-              <MenuBarExtra.Item
-                title="Mark Responded"
-                icon={Icon.CheckCircle}
-                onAction={act("done", i.id, `Responded · ${short(i.text, 40)}`)}
-              />
-              <MenuBarExtra.Item
-                title="Ignore Invitation"
-                icon={Icon.XMarkCircle}
-                onAction={act("dismiss", i.id, `Ignored · ${short(i.text, 40)}`)}
-              />
-            </MenuBarExtra.Submenu>
+              acts={["close", "mail", "dismiss"]}
+              act={act}
+            />
           ))}
         </MenuBarExtra.Section>
       )}
@@ -201,19 +172,11 @@ export default function Command() {
               title={`${short(w.recipient, 22)} · ${short(w.question, 45)}`}
               icon={{ source: Icon.Hourglass, tintColor: w.late ? Color.Orange : Color.SecondaryText }}
             >
-              {w.link && <MenuBarExtra.Item title="Open in Mail" icon={Icon.Envelope} onAction={go(w.link)} />}
-              {w.link && (
-                <MenuBarExtra.Item
-                  title="Draft Follow-up"
-                  icon={Icon.Pencil}
-                  onAction={() => draft("followup", w.id, false)}
-                />
-              )}
-              <MenuBarExtra.Item
-                title="Stop Waiting"
-                icon={Icon.XMarkCircle}
-                onAction={act("unwait", w.id, `Stopped waiting · ${short(w.recipient, 30)}`)}
-              />
+              {menuSteps(waitingSteps(w), ["mail", "draft", "dismiss"], (step) => {
+                if (step === "mail") return go(w.link ?? ""); // the plan offers it only with a link
+                if (step === "draft") return () => draft("followup", w.id, false);
+                return act("unwait", w.id, `Stopped waiting · ${short(w.recipient, 30)}`);
+              })}
               <MenuBarExtra.Section>
                 {w.subject && <MenuBarExtra.Item title={short(w.subject, 55)} icon={Icon.Bubble} />}
                 {w.replied_at && (
@@ -230,7 +193,7 @@ export default function Command() {
       )}
       {promised(data?.promises, act)}
       {snoozed(data?.snoozed, act)}
-      {upcoming(data?.upcoming)}
+      {upcoming(data?.upcoming, act)}
       <MenuBarExtra.Section>
         {undoable && (
           <MenuBarExtra.Item
