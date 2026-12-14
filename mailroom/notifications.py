@@ -43,17 +43,14 @@ def notify(cfg: dict, title: str, text: str, url: str | None = None) -> None:
 
 
 def _notifier_text(text: str) -> str:
-    """Text terminal-notifier cannot read as an option or an NSUserDefaults array.
+    """A value terminal-notifier takes as plain text.
 
-    A value starting with "-" looks like the next option, and one starting
-    with "(" (including a "[" the bracket replacement turned into one) is
-    parsed as an array and silently dropped. A leading space keeps the
-    text itself intact.
+    It reads its arguments through NSUserDefaults, which parses a bare value as a property list: one
+    starting with "-" looks like the next option, and one starting with "(", "{", "<" or '"' becomes an
+    array, a dictionary, data or nothing, and the notification is dropped. A quoted string is always a
+    string, so the text comes through exactly as written.
     """
-    text = text.replace("[", "(").replace("]", ")")
-    if text.lstrip()[:1] in ("-", "("):
-        return " " + text.lstrip()
-    return text
+    return _quoted(text)
 
 
 def _quoted(text: str) -> str:
