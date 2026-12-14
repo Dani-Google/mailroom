@@ -35,11 +35,25 @@ def notify(cfg: dict, title: str, text: str, url: str | None = None) -> None:
     title, text = title[:120], text[:300]
     tn = next((p for p in TERMINAL_NOTIFIER if os.path.exists(p)), None)
     if tn:
-        cmd = [tn, "-title", title, "-message", text.replace("[", "(").replace("]", ")")]
+        cmd = [tn, "-title", _notifier_text(title), "-message", _notifier_text(text)]
         subprocess.run(cmd + (["-open", url] if url else []), check=False, capture_output=True)
         return
     subprocess.run(["/usr/bin/osascript", "-e", f"display notification {_quoted(text)} with title {_quoted(title)}"],
                    check=False, capture_output=True)
+
+
+def _notifier_text(text: str) -> str:
+    """Text terminal-notifier cannot read as an option or an NSUserDefaults array.
+
+    A value starting with "-" looks like the next option, and one starting
+    with "(" (including a "[" the bracket replacement turned into one) is
+    parsed as an array and silently dropped. A leading space keeps the
+    text itself intact.
+    """
+    text = text.replace("[", "(").replace("]", ")")
+    if text.lstrip()[:1] in ("-", "("):
+        return " " + text.lstrip()
+    return text
 
 
 def _quoted(text: str) -> str:
